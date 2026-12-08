@@ -113,6 +113,33 @@ jobs:
           else
             npm ci --ignore-scripts --no-audit --no-fund
           fi
+      - name: Capture installed lockfile
+        working-directory: ${{ inputs.project }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { createHash } = require('node:crypto');
+          const env = process.env;
+          const text = fs.readFileSync('package-lock.json', 'utf8');
+          if (Buffer.byteLength(text) > 8 * 1024 * 1024) throw new Error('Resolved lockfile exceeds the KAVACH size limit');
+          const version = JSON.parse(text.replace(/^\uFEFF/, '')).packages['node_modules/' + env.PACKAGE]?.version;
+          if (!version || (env.PHASE === 'upgrade' && version !== env.TARGET)) throw new Error('Resolved version does not match the trial');
+          const evidence = path.join(env.RUNNER_TEMP, 'kavach-lockfile');
+          fs.mkdirSync(evidence, { recursive: true });
+          fs.writeFileSync(path.join(evidence, 'package-lock.json'), text);
+          fs.writeFileSync(path.join(evidence, 'evidence.json'), JSON.stringify({
+            runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, commit: env.GITHUB_SHA,
+            phase: env.PHASE, baselineDigest: env.LOCK_DIGEST, name: env.PACKAGE, version,
+            digest: createHash('sha256').update(text).digest('hex'),
+          }));
+          NODE
+      - name: Upload installed lockfile
+        uses: actions/upload-artifact@v7
+        with:
+          name: kavach-lockfile-${{ matrix.phase }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kavach-lockfile/
+          if-no-files-found: error
       - name: Build frontend
         working-directory: ${{ inputs.project }}
         run: npm --ignore-scripts run build
