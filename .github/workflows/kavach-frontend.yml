@@ -35,7 +35,7 @@ permissions:
 jobs:
   frontend:
     name: ${{ matrix.phase }}
-    # Match the Ubuntu version supported by the pinned Playwright browser installer.
+    # This runner image includes Google Chrome.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -118,9 +118,10 @@ jobs:
         run: npm --ignore-scripts run build
       - name: Browser smoke check
         working-directory: ${{ inputs.project }}
+        timeout-minutes: 3
         run: |
-          npm install --prefix "$RUNNER_TEMP/kavach-browser" --ignore-scripts --no-audit --no-fund playwright@1.56.1
-          "$RUNNER_TEMP/kavach-browser/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          google-chrome --version
+          npm install --prefix "$RUNNER_TEMP/kavach-browser" --ignore-scripts --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000 playwright@1.65.0
           test -x ./node_modules/.bin/vite
           ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort &
           preview=$!
@@ -137,7 +138,7 @@ jobs:
               catch (error) { if (Date.now() > deadline) throw error; }
               await new Promise(resolve => setTimeout(resolve, 250));
             }
-            const browser = await chromium.launch();
+            const browser = await chromium.launch({ channel: 'chrome' });
             try {
               const context = await browser.newContext({ serviceWorkers: 'block' });
               await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -152,6 +153,7 @@ jobs:
                 await page.locator(SMOKE_EXPECTED).first().waitFor({ timeout: 10000 });
               }
               if (errors.length) throw new Error(errors.join('\n'));
+              console.log('Browser smoke check passed for ' + SMOKE_PAGE);
             } finally { await browser.close(); }
           }
           check().catch(error => { console.error(error); process.exitCode = 1; });
