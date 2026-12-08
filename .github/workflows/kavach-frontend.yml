@@ -35,7 +35,8 @@ permissions:
 jobs:
   frontend:
     name: ${{ matrix.phase }}
-    runs-on: ubuntu-latest
+    # Match the Ubuntu version supported by the pinned Playwright browser installer.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
