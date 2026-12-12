@@ -35,7 +35,7 @@ permissions:
 jobs:
   frontend:
     name: ${{ matrix.phase }}
-    # Match the Ubuntu version supported by the pinned Playwright browser installer.
+    # This runner image includes Google Chrome.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -113,19 +113,49 @@ jobs:
           else
             npm ci --ignore-scripts --no-audit --no-fund
           fi
+      - name: Capture installed lockfile
+        working-directory: ${{ inputs.project }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { createHash } = require('node:crypto');
+          const env = process.env;
+          const text = fs.readFileSync('package-lock.json', 'utf8');
+          if (Buffer.byteLength(text) > 8 * 1024 * 1024) throw new Error('Resolved lockfile exceeds the KAVACH size limit');
+          const version = JSON.parse(text.replace(/^\uFEFF/, '')).packages['node_modules/' + env.PACKAGE]?.version;
+          if (!version || (env.PHASE === 'upgrade' && version !== env.TARGET)) throw new Error('Resolved version does not match the trial');
+          const evidence = path.join(env.RUNNER_TEMP, 'kavach-lockfile');
+          fs.mkdirSync(evidence, { recursive: true });
+          fs.writeFileSync(path.join(evidence, 'package-lock.json'), text);
+          fs.writeFileSync(path.join(evidence, 'evidence.json'), JSON.stringify({
+            runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, commit: env.GITHUB_SHA,
+            phase: env.PHASE, baselineDigest: env.LOCK_DIGEST, name: env.PACKAGE, version,
+            digest: createHash('sha256').update(text).digest('hex'),
+          }));
+          NODE
+      - name: Upload installed lockfile
+        uses: actions/upload-artifact@v7
+        with:
+          name: kavach-lockfile-${{ matrix.phase }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kavach-lockfile/
+          if-no-files-found: error
       - name: Build frontend
         working-directory: ${{ inputs.project }}
         run: npm --ignore-scripts run build
       - name: Browser smoke check
+        id: browser
         working-directory: ${{ inputs.project }}
+        timeout-minutes: 3
         run: |
-          npm install --prefix "$RUNNER_TEMP/kavach-browser" --ignore-scripts --no-audit --no-fund playwright@1.56.1
-          "$RUNNER_TEMP/kavach-browser/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          google-chrome --version
+          npm install --prefix "$RUNNER_TEMP/kavach-browser" --ignore-scripts --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000 playwright@1.65.0
           test -x ./node_modules/.bin/vite
           ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort &
           preview=$!
           trap 'kill "$preview" 2>/dev/null || true' EXIT
           node <<'NODE'
+          const { appendFileSync } = require('node:fs');
           const path = require('node:path');
           const { chromium } = require(path.join(process.env.RUNNER_TEMP, 'kavach-browser/node_modules/playwright'));
           const origin = 'http://127.0.0.1:4173';
@@ -137,7 +167,7 @@ jobs:
               catch (error) { if (Date.now() > deadline) throw error; }
               await new Promise(resolve => setTimeout(resolve, 250));
             }
-            const browser = await chromium.launch();
+            const browser = await chromium.launch({ channel: 'chrome' });
             try {
               const context = await browser.newContext({ serviceWorkers: 'block' });
               await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -145,14 +175,29 @@ jobs:
               const errors = [];
               page.on('pageerror', error => errors.push(error.message));
               const response = await page.goto(new URL(SMOKE_PAGE, origin).href, { timeout: 15000 });
-              if (!response?.ok()) throw new Error('Preview returned HTTP ' + response?.status());
-              await page.locator(SMOKE_READY).first().waitFor({ timeout: 10000 });
-              if (SMOKE_CLICK) {
-                await page.locator(SMOKE_CLICK).click({ timeout: 10000 });
-                await page.locator(SMOKE_EXPECTED).first().waitFor({ timeout: 10000 });
+              if (!response) throw new Error('Preview navigation returned no HTTP response');
+              if (!response.ok()) return 'Preview returned HTTP ' + response.status();
+              try {
+                await page.locator(SMOKE_READY).first().waitFor({ timeout: 10000 });
+                if (SMOKE_CLICK) {
+                  await page.locator(SMOKE_CLICK).click({ timeout: 10000 });
+                  await page.locator(SMOKE_EXPECTED).first().waitFor({ timeout: 10000 });
+                }
+              } catch (error) {
+                if (error.name === 'TimeoutError') return 'The expected browser interaction did not complete: ' + error.message;
+                throw error;
               }
-              if (errors.length) throw new Error(errors.join('\n'));
+              return errors.length ? errors.join('\n') : null;
             } finally { await browser.close(); }
           }
-          check().catch(error => { console.error(error); process.exitCode = 1; });
+          check().then(failure => {
+            if (failure) console.error(failure);
+            else console.log('Browser smoke check passed for ' + SMOKE_PAGE);
+            appendFileSync(process.env.GITHUB_OUTPUT, 'result=' + (failure ? 'assertion-failed' : 'passed') + '\n');
+          }).catch(error => { console.error(error); process.exitCode = 1; });
           NODE
+      - name: Confirm browser check outcome
+        if: ${{ steps.browser.outputs.result != '' }}
+        env:
+          SMOKE_RESULT: ${{ steps.browser.outputs.result }}
+        run: test "$SMOKE_RESULT" = passed
