@@ -314,7 +314,7 @@ jobs:
                   await page.locator(SMOKE_EXPECTED).first().waitFor({ timeout: 10000 });
                 }
                 if (apiPath) {
-                  await page.getByPlaceholder('admin', { exact: true }).fill('admin');
+                  await page.getByPlaceholder('admin access only', { exact: true }).fill('admin', { timeout: 10000 });
                   await page.locator('input[type="password"]').fill(process.env.LAND_SMOKE_PASSWORD);
                   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
                   await page.getByText('KAVACH-SMOKE-001', { exact: true }).waitFor({ timeout: 10000 });
