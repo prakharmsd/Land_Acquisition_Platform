@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       project:
-        description: Repository-relative Vite project directory
+        description: Repository-relative npm project directory
         required: true
         default: .
       name:
@@ -28,6 +28,9 @@ on:
       expected:
         description: Optional CSS selector to find after clicking
         default: ""
+      required_checks:
+        description: Optional JSON configuration for framework, workspace, npm scripts and a local API check
+        default: "{}"
 
 permissions:
   contents: read
@@ -35,7 +38,7 @@ permissions:
 jobs:
   frontend:
     name: ${{ matrix.phase }}
-    # Match the Ubuntu version supported by the pinned Playwright browser installer.
+    # This runner image includes Google Chrome.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -52,7 +55,10 @@ jobs:
       SMOKE_READY: ${{ inputs.ready }}
       SMOKE_CLICK: ${{ inputs.click }}
       SMOKE_EXPECTED: ${{ inputs.expected }}
+      REQUIRED_CHECKS: ${{ inputs.required_checks }}
       CI: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+      VITE_API_URL: http://127.0.0.1:18400
     steps:
       - uses: actions/checkout@v7
         with:
@@ -85,47 +91,163 @@ jobs:
           }
           const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'));
           const lock = JSON.parse(source);
-          if (manifest.workspaces || ![2, 3].includes(lock.lockfileVersion) || !manifest.scripts?.build?.trim()) {
-            throw new Error('Use a single-package npm project with a build script and a v2/v3 lockfile');
+          const { scripts = '', apiPath = '', apiExpected = '', framework = 'vite', workspace = '' } = JSON.parse(process.env.REQUIRED_CHECKS);
+          if (typeof workspace !== 'string' || workspace.length > 200 ||
+            (workspace && !workspace.split('/').every(part => /^[a-z\d_-][a-z\d_.-]*$/i.test(part) && part.toLowerCase() !== 'node_modules'))) {
+            throw new Error('Choose a workspace path relative to the lockfile directory');
           }
+          let trialManifest = manifest;
+          if (workspace) {
+            const directory = path.resolve(project, workspace);
+            if (fs.realpathSync(directory) !== directory || !fs.lstatSync(path.join(directory, 'package.json')).isFile()) {
+              throw new Error('Choose a workspace with a regular package.json inside the project');
+            }
+            trialManifest = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
+            const link = lock.packages?.['node_modules/' + trialManifest.name];
+            if (!manifest.workspaces || link?.link !== true || link.resolved !== workspace || !lock.packages?.[workspace]) {
+              throw new Error('The workspace is not linked from the scanned root lockfile');
+            }
+            require('node:child_process').execFileSync('npm', ['pkg', 'get', 'name', '--workspace=./' + workspace], { stdio: 'pipe', timeout: 10000 });
+          }
+          if ((!workspace && manifest.workspaces) || ![2, 3].includes(lock.lockfileVersion) || !trialManifest.scripts?.build?.trim()) {
+            throw new Error('Use an npm project or a selected workspace with a build script and a v2/v3 root lockfile');
+          }
+          function resolvedLocation(packages, name, workspace) {
+            const segments = workspace.split('/').filter(Boolean);
+            while (true) {
+              const location = [...segments, 'node_modules', name].join('/');
+              if (Object.hasOwn(packages, location)) return location;
+              if (!segments.length) return undefined;
+              segments.pop();
+            }
+          }
+          const location = lock.packages && resolvedLocation(lock.packages, PACKAGE, workspace);
           if (!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(PACKAGE) ||
             !/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(TARGET) ||
-            !(Object.hasOwn(manifest.dependencies ?? {}, PACKAGE) || Object.hasOwn(manifest.devDependencies ?? {}, PACKAGE)) ||
-            !lock.packages?.['node_modules/' + PACKAGE]?.version) {
+            !(Object.hasOwn(trialManifest.dependencies ?? {}, PACKAGE) || Object.hasOwn(trialManifest.devDependencies ?? {}, PACKAGE)) ||
+            !location || !lock.packages[location]?.version || lock.packages[location].link) {
             throw new Error('Choose an exact version for a locked direct dependency');
           }
           if (!/^\/(?!\/)[^\\\u0000-\u001f]*$/.test(SMOKE_PAGE) || !SMOKE_READY.trim() ||
             Boolean(SMOKE_CLICK.trim()) !== Boolean(SMOKE_EXPECTED.trim())) throw new Error('Invalid smoke check configuration');
+          if (!['vite', 'next', 'sveltekit', 'astro'].includes(framework)) throw new Error('Choose the Vite, Next.js, SvelteKit, or Astro preset');
+          if (typeof scripts !== 'string' || (scripts && !scripts.split(',').every(name => ['test', 'typecheck', 'lint'].includes(name))) ||
+            typeof apiPath !== 'string' || (apiPath && (apiPath.length > 200 || !/^\/(?!\/)[^\\\s#]*$/.test(apiPath))) ||
+            typeof apiExpected !== 'string' || apiExpected.length > 160 || (apiExpected && !apiPath)) {
+            throw new Error('Invalid required check configuration');
+          }
+          fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'kavach-resolve.cjs'), 'module.exports = ' + resolvedLocation.toString());
+          fs.appendFileSync(process.env.GITHUB_ENV, [
+            'REQUIRE_TEST=' + scripts.split(',').includes('test'),
+            'REQUIRE_TYPECHECK=' + scripts.split(',').includes('typecheck'),
+            'REQUIRE_LINT=' + scripts.split(',').includes('lint'),
+            'PREVIEW_FRAMEWORK=' + framework,
+            'TRIAL_WORKSPACE=' + workspace,
+            'TRIAL_DIRECTORY=' + (workspace || '.'),
+          ].join('\n') + '\n');
           NODE
       - name: Install dependencies
+        id: install
         working-directory: ${{ inputs.project }}
         run: |
           if [ "$PHASE" = upgrade ]; then
             node <<'NODE'
           const fs = require('node:fs');
-          const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const manifestPath = require('node:path').join(process.env.TRIAL_DIRECTORY, 'package.json');
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
           const section = Object.hasOwn(manifest.dependencies ?? {}, process.env.PACKAGE) ? 'dependencies' : 'devDependencies';
           manifest[section][process.env.PACKAGE] = process.env.TARGET;
-          fs.writeFileSync('package.json', JSON.stringify(manifest, null, 2) + '\n');
+          fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
           NODE
             npm install --ignore-scripts --no-audit --no-fund
-            node -e 'const v=require("./package-lock.json").packages["node_modules/"+process.env.PACKAGE]?.version; if(v!==process.env.TARGET) throw Error("Dependency resolved to "+v)'
           else
             npm ci --ignore-scripts --no-audit --no-fund
           fi
-      - name: Build frontend
-        working-directory: ${{ inputs.project }}
-        run: npm --ignore-scripts run build
-      - name: Browser smoke check
+      - name: Capture installed lockfile
         working-directory: ${{ inputs.project }}
         run: |
-          npm install --prefix "$RUNNER_TEMP/kavach-browser" --ignore-scripts --no-audit --no-fund playwright@1.56.1
-          "$RUNNER_TEMP/kavach-browser/node_modules/.bin/playwright" install --with-deps --only-shell chromium
-          test -x ./node_modules/.bin/vite
-          ./node_modules/.bin/vite preview --host 127.0.0.1 --port 4173 --strictPort &
-          preview=$!
-          trap 'kill "$preview" 2>/dev/null || true' EXIT
           node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { createHash } = require('node:crypto');
+          const env = process.env;
+          const text = fs.readFileSync('package-lock.json', 'utf8');
+          if (Buffer.byteLength(text) > 8 * 1024 * 1024) throw new Error('Resolved lockfile exceeds the KAVACH size limit');
+          const packages = JSON.parse(text.replace(/^\uFEFF/, '')).packages;
+          const resolveLocked = require(path.join(env.RUNNER_TEMP, 'kavach-resolve.cjs'));
+          const location = resolveLocked(packages, env.PACKAGE, env.TRIAL_WORKSPACE);
+          const version = packages[location]?.version;
+          if (!version || (env.PHASE === 'upgrade' && version !== env.TARGET)) throw new Error('Resolved version does not match the trial');
+          const evidence = path.join(env.RUNNER_TEMP, 'kavach-lockfile');
+          fs.mkdirSync(evidence, { recursive: true });
+          fs.writeFileSync(path.join(evidence, 'package-lock.json'), text);
+          fs.writeFileSync(path.join(evidence, 'evidence.json'), JSON.stringify({
+            runId: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, commit: env.GITHUB_SHA,
+            phase: env.PHASE, baselineDigest: env.LOCK_DIGEST, name: env.PACKAGE, version,
+            ...(env.TRIAL_WORKSPACE ? { workspace: env.TRIAL_WORKSPACE, location } : {}),
+            digest: createHash('sha256').update(text).digest('hex'),
+          }));
+          NODE
+      - name: Upload installed lockfile
+        uses: actions/upload-artifact@v7
+        with:
+          name: kavach-lockfile-${{ matrix.phase }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kavach-lockfile/
+          if-no-files-found: error
+      - name: Prepare disposable Land Acquisition backend
+        run: |
+          python3 -m venv "$RUNNER_TEMP/land-venv"
+          "$RUNNER_TEMP/land-venv/bin/python" -m pip install --disable-pip-version-check -r backend/requirements.txt
+          mkdir -p "$RUNNER_TEMP/land-backend/data"
+          cp -r backend/app "$RUNNER_TEMP/land-backend/app"
+          cp .github/scripts/land-smoke-backend.py "$RUNNER_TEMP/land-backend/"
+      - name: Build frontend
+        working-directory: ${{ inputs.project }}
+        run: |
+          cd -- "$TRIAL_DIRECTORY"
+          npm --ignore-scripts run build
+      - name: Browser smoke check
+        id: browser
+        working-directory: ${{ inputs.project }}
+        timeout-minutes: 3
+        run: |
+          google-chrome --version
+          npm install --prefix "$RUNNER_TEMP/kavach-browser" --ignore-scripts --no-audit --no-fund --fetch-retries=1 --fetch-timeout=30000 playwright@1.65.0
+          project_root="$PWD"
+          cd -- "$TRIAL_DIRECTORY"
+          bin_dir="$PWD"
+          if [ "$PREVIEW_FRAMEWORK" = vite ] || [ "$PREVIEW_FRAMEWORK" = next ]; then
+            while [ ! -x "$bin_dir/node_modules/.bin/$PREVIEW_FRAMEWORK" ] && [ "$bin_dir" != "$project_root" ]; do
+              bin_dir="$(dirname "$bin_dir")"
+            done
+          fi
+          case "$PREVIEW_FRAMEWORK" in
+            vite) preview_command=("$bin_dir/node_modules/.bin/vite" preview --host 127.0.0.1 --port 4173 --strictPort) ;;
+            next) preview_command=("$bin_dir/node_modules/.bin/next" start --hostname 127.0.0.1 --port 4173) ;;
+            sveltekit)
+              test -f build/index.js
+              export HOST=127.0.0.1 PORT=4173 ORIGIN=http://127.0.0.1:4173
+              preview_command=(node build/index.js) ;;
+            astro)
+              test -f dist/server/entry.mjs
+              export HOST=127.0.0.1 PORT=4173
+              preview_command=(node dist/server/entry.mjs) ;;
+            *) echo 'Unknown preview framework' >&2; exit 1 ;;
+          esac
+          command -v "${preview_command[0]}" >/dev/null
+          "${preview_command[@]}" &
+          preview=$!
+          LAND_SMOKE_PASSWORD="$(node -p 'require("node:crypto").randomUUID()')"
+          echo "::add-mask::$LAND_SMOKE_PASSWORD"
+          export LAND_SMOKE_PASSWORD
+          (
+            cd "$RUNNER_TEMP/land-backend"
+            exec "$RUNNER_TEMP/land-venv/bin/python" land-smoke-backend.py
+          ) &
+          backend=$!
+          trap 'kill "$preview" "$backend" 2>/dev/null || true' EXIT
+          node <<'NODE'
+          const { appendFileSync } = require('node:fs');
           const path = require('node:path');
           const { chromium } = require(path.join(process.env.RUNNER_TEMP, 'kavach-browser/node_modules/playwright'));
           const origin = 'http://127.0.0.1:4173';
@@ -137,22 +259,111 @@ jobs:
               catch (error) { if (Date.now() > deadline) throw error; }
               await new Promise(resolve => setTimeout(resolve, 250));
             }
-            const browser = await chromium.launch();
+            const { apiPath, apiExpected } = JSON.parse(process.env.REQUIRED_CHECKS);
+            const backendOrigin = 'http://127.0.0.1:18400';
+            for (let attempt = 0; ; attempt++) {
+              const healthy = await fetch(backendOrigin + '/api/health', { signal: AbortSignal.timeout(1000) })
+                .then(response => response.ok).catch(() => false);
+              if (healthy) break;
+              if (attempt === 79) throw new Error('Disposable backend did not become healthy');
+              await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            if (apiPath) {
+              const login = await fetch(backendOrigin + '/api/auth/login', {
+                method: 'POST', body: new URLSearchParams({ username: 'admin', password: process.env.LAND_SMOKE_PASSWORD }),
+                redirect: 'error', signal: AbortSignal.timeout(5000),
+              });
+              if (!login.ok) throw new Error('Disposable admin sign-in returned HTTP ' + login.status);
+              const { access_token: token } = await login.json();
+              if (typeof token !== 'string' || !token) throw new Error('Disposable admin sign-in returned no access token');
+              const apiUrl = new URL(apiPath, backendOrigin);
+              if (apiUrl.origin !== backendOrigin) throw new Error('API check must target the disposable backend');
+              const response = await fetch(apiUrl, { headers: { Authorization: 'Bearer ' + token }, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+              let passed = response.ok;
+              if (passed && apiExpected) {
+                const reader = response.body?.getReader();
+                let text = '';
+                const decoder = new TextDecoder();
+                try {
+                  while (reader && text.length < 65536 && !text.includes(apiExpected)) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    text += decoder.decode(value, { stream: true }).slice(0, 65536 - text.length);
+                  }
+                  passed = text.includes(apiExpected);
+                } finally { await reader?.cancel(); }
+              }
+              await response.body?.cancel().catch(() => {});
+              if (!passed) console.error('API check received HTTP ' + response.status + ' or lacked the expected text');
+              appendFileSync(process.env.GITHUB_OUTPUT, 'api_result=' + (passed ? 'passed' : 'assertion-failed') + '\n');
+            }
+            const browser = await chromium.launch({ channel: 'chrome' });
             try {
               const context = await browser.newContext({ serviceWorkers: 'block' });
-              await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+              await context.route('**/*', route => [origin, backendOrigin].includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
               const page = await context.newPage();
               const errors = [];
               page.on('pageerror', error => errors.push(error.message));
               const response = await page.goto(new URL(SMOKE_PAGE, origin).href, { timeout: 15000 });
-              if (!response?.ok()) throw new Error('Preview returned HTTP ' + response?.status());
-              await page.locator(SMOKE_READY).first().waitFor({ timeout: 10000 });
-              if (SMOKE_CLICK) {
-                await page.locator(SMOKE_CLICK).click({ timeout: 10000 });
-                await page.locator(SMOKE_EXPECTED).first().waitFor({ timeout: 10000 });
+              if (!response) throw new Error('Preview navigation returned no HTTP response');
+              if (!response.ok()) return 'Preview returned HTTP ' + response.status();
+              try {
+                await page.locator(SMOKE_READY).first().waitFor({ timeout: 10000 });
+                if (SMOKE_CLICK) {
+                  await page.locator(SMOKE_CLICK).click({ timeout: 10000 });
+                  await page.locator(SMOKE_EXPECTED).first().waitFor({ timeout: 10000 });
+                }
+                if (apiPath) {
+                  await page.getByPlaceholder('admin', { exact: true }).fill('admin');
+                  await page.locator('input[type="password"]').fill(process.env.LAND_SMOKE_PASSWORD);
+                  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+                  await page.getByText('KAVACH-SMOKE-001', { exact: true }).waitFor({ timeout: 10000 });
+                }
+              } catch (error) {
+                if (error.name === 'TimeoutError') return 'The expected browser interaction did not complete: ' + error.message;
+                throw error;
               }
-              if (errors.length) throw new Error(errors.join('\n'));
+              return errors.length ? errors.join('\n') : null;
             } finally { await browser.close(); }
           }
-          check().catch(error => { console.error(error); process.exitCode = 1; });
+          check().then(failure => {
+            if (failure) console.error(failure);
+            else console.log('Browser smoke check passed for ' + SMOKE_PAGE);
+            appendFileSync(process.env.GITHUB_OUTPUT, 'result=' + (failure ? 'assertion-failed' : 'passed') + '\n');
+          }).catch(error => { console.error(error); process.exitCode = 1; });
           NODE
+      - name: Confirm browser check outcome
+        if: ${{ steps.browser.outputs.result != '' }}
+        env:
+          SMOKE_RESULT: ${{ steps.browser.outputs.result }}
+        run: test "$SMOKE_RESULT" = passed
+      - name: Required API check
+        if: ${{ !cancelled() && steps.browser.outputs.api_result != '' }}
+        env:
+          API_RESULT: ${{ steps.browser.outputs.api_result }}
+        run: test "$API_RESULT" = passed
+      - name: Required npm test
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && env.REQUIRE_TEST == 'true' }}
+        working-directory: ${{ inputs.project }}
+        timeout-minutes: 3
+        run: |
+          cd -- "$TRIAL_DIRECTORY"
+          npm --ignore-scripts run test
+      - name: Required npm typecheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && env.REQUIRE_TYPECHECK == 'true' }}
+        working-directory: ${{ inputs.project }}
+        timeout-minutes: 3
+        run: |
+          cd -- "$TRIAL_DIRECTORY"
+          npm --ignore-scripts run typecheck
+      - name: Required npm lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && env.REQUIRE_LINT == 'true' }}
+        working-directory: ${{ inputs.project }}
+        timeout-minutes: 3
+        run: |
+          cd -- "$TRIAL_DIRECTORY"
+          npm --ignore-scripts run lint
+      - name: Verify installed dependency tree
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: ${{ inputs.project }}
+        run: npm ls --all --omit=optional
